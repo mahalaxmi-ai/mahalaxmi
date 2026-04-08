@@ -284,7 +284,7 @@ fn env_override_invalid_worker_timeout_keeps_configured_value() {
         &i18n,
     )
     .unwrap();
-    assert_eq!(config.orchestration.worker_timeout_seconds, 600);
+    assert_eq!(config.orchestration.worker_timeout_seconds, 1800);
     std::env::remove_var("MAHALAXMI_WORKER_TIMEOUT");
 }
 
@@ -561,7 +561,7 @@ fn default_config_field_values() {
     assert_eq!(config.orchestration.max_concurrent_workers, 0); // 0 = auto-scale (P1)
     assert_eq!(config.orchestration.consensus_strategy, "weighted_voting");
     assert_eq!(config.orchestration.manager_timeout_seconds, 300);
-    assert_eq!(config.orchestration.worker_timeout_seconds, 600);
+    assert_eq!(config.orchestration.worker_timeout_seconds, 1800);
     assert_eq!(config.verification.max_retries, 3);
     assert_eq!(config.providers.default_provider, "claude-code");
     assert_eq!(config.ui.theme, "dark");

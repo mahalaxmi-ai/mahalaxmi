@@ -6,12 +6,21 @@ use mahalaxmi_core::i18n::I18nService;
 use mahalaxmi_core::types::{ProcessCommand, ProviderId};
 use mahalaxmi_core::MahalaxmiResult;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::credentials::{AuthMethod, AuthMode, CredentialSpec};
 use crate::markers::OutputMarkers;
 use crate::metadata::ProviderMetadata;
 use crate::traits::AiProvider;
 use crate::types::ProviderCapabilities;
+
+/// Maximum time allowed for the `validate_for_invocation` probe subprocess.
+/// In test builds this is shortened to keep the test suite fast while still
+/// exercising the timeout code path.
+#[cfg(not(test))]
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 /// AI provider for Anthropic's Claude Code CLI tool.
@@ -111,23 +120,37 @@ impl ClaudeCodeProvider {
     ///
     /// When the provider is configured without an API key (subscription-login
     /// mode), this runs `claude auth status` to confirm the session is still
-    /// active. If the session has expired the caller receives `AuthExpired`
-    /// so the UI can surface a targeted "Re-authenticate" action rather than
-    /// a generic orchestration failure.
+    /// active. If the session has expired the caller receives
+    /// [`MahalaxmiError::AuthExpired`] so the UI can surface a targeted
+    /// "Re-authenticate" action rather than a generic orchestration failure.
     ///
-    /// No-ops when an API key is configured — key auth never expires
-    /// between app restarts.
+    /// The probe subprocess is killed and the error returned if it does not
+    /// complete within [`PROBE_TIMEOUT`] (10 seconds in production).
+    ///
+    /// No-ops when an API key is configured — key auth never expires between
+    /// app restarts.
     pub async fn validate_for_invocation(&self) -> MahalaxmiResult<()> {
         if self.config.api_key.is_some() {
             return Ok(());
         }
 
-        let output = tokio::process::Command::new(&self.cli_binary)
+        let probe = tokio::process::Command::new(&self.cli_binary)
             .args(["auth", "status"])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
+            .stderr(std::process::Stdio::piped())
+            .output();
+
+        let output = tokio::time::timeout(PROBE_TIMEOUT, probe)
             .await
+            .map_err(|_| MahalaxmiError::AuthExpired {
+                provider: "Claude Code".into(),
+                message: format!(
+                    "Claude CLI did not respond within {} seconds. \
+                     Please verify the CLI is installed and re-authenticate: \
+                     run 'claude auth login'",
+                    PROBE_TIMEOUT.as_secs()
+                ),
+            })?
             .map_err(|e| MahalaxmiError::AuthExpired {
                 provider: "Claude Code".into(),
                 message: format!(
@@ -137,11 +160,18 @@ impl ClaudeCodeProvider {
             })?;
 
         if !output.status.success() {
+            let stderr_text = String::from_utf8_lossy(&output.stderr);
+            let hint = if stderr_text.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", stderr_text.trim())
+            };
             return Err(MahalaxmiError::AuthExpired {
                 provider: "Claude Code".into(),
-                message: "Your Claude subscription session has expired. \
-                           Please re-authenticate: run 'claude auth login'"
-                    .into(),
+                message: format!(
+                    "Your Claude subscription session has expired{hint}. \
+                     Please re-authenticate: run 'claude auth login'"
+                ),
             });
         }
 
@@ -461,6 +491,10 @@ impl AiProvider for ClaudeCodeProvider {
 
     fn apply_model_override(&mut self, model_id: Option<String>) {
         self.config.selected_model = model_id;
+    }
+
+    fn supports_print_mode(&self) -> bool {
+        true
     }
 
     fn configure(&self, config: &MahalaxmiConfig) -> Box<dyn AiProvider> {

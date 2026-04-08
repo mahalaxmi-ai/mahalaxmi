@@ -160,8 +160,13 @@ pub fn topological_sort(tasks: &[WorkerTask], i18n: &I18nService) -> MahalaxmiRe
 /// previous one (in deterministic sort order by `task_id`).  Only new edges
 /// are added — if a dependency already exists it is not duplicated.
 ///
-/// A `tracing::warn!` is emitted for every synthetic edge so the operator
-/// can see which tasks were serialized and why.
+/// **Cycle safety**: if adding a synthetic edge would introduce a cycle (which
+/// can happen when manager-supplied explicit `depends_on` edges already create
+/// a reverse path), that edge is silently skipped.  The file conflict is
+/// tolerated rather than crashing the plan.  A `tracing::info!` is emitted
+/// for every skipped edge so the operator can diagnose the skip.
+///
+/// A `tracing::warn!` is emitted for every edge that is applied.
 ///
 /// Call this **before** `build_phases()` so the serialization edges are
 /// visible to the topological sort.
@@ -178,8 +183,8 @@ pub fn add_file_conflict_edges(tasks: &mut [WorkerTask]) {
         }
     }
 
-    // Collect synthetic edges: (earlier_id, later_id)
-    let mut new_edges: Vec<(TaskId, TaskId)> = Vec::new();
+    // Collect candidate synthetic edges: (earlier_id, later_id, shared_file).
+    let mut candidates: Vec<(TaskId, TaskId, String)> = Vec::new();
 
     for (file, mut task_ids) in path_to_tasks {
         if task_ids.len() <= 1 {
@@ -190,31 +195,104 @@ pub fn add_file_conflict_edges(tasks: &mut [WorkerTask]) {
         for window in task_ids.windows(2) {
             let earlier = &window[0];
             let later = &window[1];
-            // Skip if the edge already exists.
+            // Skip if the dependency already exists.
             let already = tasks
                 .iter()
                 .find(|t| &t.task_id == later)
                 .map(|t| t.dependencies.contains(earlier))
                 .unwrap_or(false);
             if !already {
-                tracing::warn!(
-                    earlier_task = %earlier,
-                    later_task = %later,
-                    shared_file = %file,
-                    "REQ-005: serializing task {} after task {} — both claim file '{}'",
-                    later, earlier, file
-                );
-                new_edges.push((earlier.clone(), later.clone()));
+                candidates.push((earlier.clone(), later.clone(), file.clone()));
             }
         }
     }
 
-    // Apply edges: add each synthetic dependency to the later task.
-    for (earlier, later) in new_edges {
-        if let Some(task) = tasks.iter_mut().find(|t| t.task_id == later) {
-            task.dependencies.push(earlier);
+    // Sort candidates so that the application order is deterministic regardless
+    // of HashMap iteration order.  Sorting by (earlier, later, file) means
+    // edges between tasks with lower-sorted IDs are applied first, which gives
+    // a stable, greedy serialization: the first safe edge in each conflict
+    // group is preferred, and the skipped edges are the minimum set needed to
+    // break cycles.
+    candidates.sort_by(|a, b| {
+        a.0.as_str()
+            .cmp(b.0.as_str())
+            .then(a.1.as_str().cmp(b.1.as_str()))
+            .then(a.2.as_str().cmp(b.2.as_str()))
+    });
+
+    // Build the current dependency adjacency map (task → its direct deps).
+    // We update this incrementally as we apply edges so that each cycle check
+    // reflects all previously-applied synthetic edges.
+    let mut dep_adj: HashMap<TaskId, HashSet<TaskId>> = HashMap::new();
+    for task in tasks.iter() {
+        dep_adj.entry(task.task_id.clone()).or_default();
+        for dep in &task.dependencies {
+            dep_adj
+                .entry(task.task_id.clone())
+                .or_default()
+                .insert(dep.clone());
         }
     }
+
+    // Apply candidates one by one, skipping any that would introduce a cycle.
+    for (earlier, later, file) in candidates {
+        // Adding `later depends on earlier` creates a cycle iff `later` is
+        // already reachable from `earlier` through the current dep graph
+        // (meaning earlier transitively depends on later).
+        if dep_adj_reachable(&earlier, &later, &dep_adj) {
+            tracing::info!(
+                earlier_task = %earlier,
+                later_task = %later,
+                shared_file = %file,
+                "REQ-005: skipping file-conflict edge ({} after {}) for '{}' — would create cycle",
+                later, earlier, file,
+            );
+            continue;
+        }
+        tracing::warn!(
+            earlier_task = %earlier,
+            later_task = %later,
+            shared_file = %file,
+            "REQ-005: serializing task {} after task {} — both claim file '{}'",
+            later, earlier, file
+        );
+        if let Some(task) = tasks.iter_mut().find(|t| t.task_id == later) {
+            task.dependencies.push(earlier.clone());
+        }
+        dep_adj
+            .entry(later.clone())
+            .or_default()
+            .insert(earlier);
+    }
+}
+
+/// BFS reachability over the dependency adjacency map.
+///
+/// Returns `true` if `to` is reachable from `from` by following dependency
+/// edges (i.e., `from` transitively depends on `to`).
+fn dep_adj_reachable(
+    from: &TaskId,
+    to: &TaskId,
+    dep_adj: &HashMap<TaskId, HashSet<TaskId>>,
+) -> bool {
+    let mut visited: HashSet<&TaskId> = HashSet::new();
+    let mut queue: VecDeque<&TaskId> = VecDeque::new();
+    queue.push_back(from);
+    while let Some(node) = queue.pop_front() {
+        if node == to {
+            return true;
+        }
+        if visited.insert(node) {
+            if let Some(deps) = dep_adj.get(node) {
+                for dep in deps {
+                    if !visited.contains(dep) {
+                        queue.push_back(dep);
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Build execution phases from a set of tasks using topological ordering.

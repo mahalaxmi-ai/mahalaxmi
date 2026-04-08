@@ -757,33 +757,55 @@ impl WorktreeManager {
         let stashed = !stash_out.contains("No local changes to save");
         // Sync local branch to remote. Try fast-forward first; if the branches
         // have diverged (e.g. previous cycle PRs were merged directly into the
-        // remote), reset hard to origin so workers always start from the latest
-        // remote HEAD rather than a stale local commit.
+        // remote), attempt a rebase fallback before resorting to reset --hard.
         let remote_ref = format!("origin/{}", branch);
-        let synced = run_git(
+        let merge_result = run_git(
             &self.project_root,
             &["merge", "--ff-only", &remote_ref],
             &self.i18n,
-        )
-        .is_ok();
-        if !synced {
-            // Fast-forward failed — branches have diverged. Reset hard to the
-            // remote ref so workers branch from the correct remote state.
-            if let Err(e) = run_git(
+        );
+
+        if merge_result.is_err() {
+            // Fast-forward failed — branches have diverged. Try rebase as fallback
+            // to preserve local work while incorporating remote changes.
+            tracing::warn!(
+                branch = %branch,
+                "fast-forward merge failed; attempting rebase fallback"
+            );
+
+            if run_git(
                 &self.project_root,
-                &["reset", "--hard", &remote_ref],
+                &["rebase", &remote_ref],
                 &self.i18n,
-            ) {
-                tracing::warn!(
-                    branch = %branch,
-                    error = %e,
-                    "reset --hard to remote failed — workers will branch from local state"
-                );
-            } else {
+            ).is_ok() {
                 tracing::info!(
                     branch = %branch,
-                    "target branch diverged from remote — reset to remote HEAD"
+                    "rebase fallback succeeded — branch synced with remote"
                 );
+            } else {
+                // Rebase also failed. Abort to clean state, then reset hard as last resort.
+                let _ = run_git_silent(&self.project_root, &["rebase", "--abort"], &self.i18n);
+                tracing::warn!(
+                    branch = %branch,
+                    "rebase fallback failed; falling back to reset --hard"
+                );
+
+                if let Err(e) = run_git(
+                    &self.project_root,
+                    &["reset", "--hard", &remote_ref],
+                    &self.i18n,
+                ) {
+                    tracing::warn!(
+                        branch = %branch,
+                        error = %e,
+                        "reset --hard to remote failed — branch may be in inconsistent state"
+                    );
+                } else {
+                    tracing::info!(
+                        branch = %branch,
+                        "target branch diverged from remote — reset to remote HEAD"
+                    );
+                }
             }
         }
         if stashed {
@@ -1129,6 +1151,7 @@ impl WorktreeManager {
     /// Create a pull request / merge request for a worker branch.
     ///
     /// Uses `gh pr create` (GitHub) or `glab mr create` (GitLab).
+    /// A non-zero exit from the CLI tool is logged at `warn!` and returned as `Err`.
     /// Returns the PR/MR URL on success.
     pub fn create_pull_request(
         &self,
@@ -1137,6 +1160,28 @@ impl WorktreeManager {
         platform: mahalaxmi_core::types::GitPrPlatform,
         auto_merge: bool,
     ) -> MahalaxmiResult<String> {
+        self.create_pull_request_inner(worker_id, target_branch, platform, auto_merge, run_cli_tool)
+    }
+
+    /// Inner implementation of `create_pull_request` that accepts an injectable CLI runner.
+    ///
+    /// `cli_fn` has the same signature as `run_cli_tool` — it receives `(tool, cwd, args, token,
+    /// i18n)` and returns the stdout string or an `Err`.  The production path passes
+    /// `run_cli_tool`; tests pass a spy closure.
+    ///
+    /// Non-zero CLI exits are logged at `warn!` inside `run_cli_tool` (or the spy) and
+    /// propagated as `Err` to the caller — they are never silently swallowed.
+    fn create_pull_request_inner<F>(
+        &self,
+        worker_id: WorkerId,
+        target_branch: &str,
+        platform: mahalaxmi_core::types::GitPrPlatform,
+        auto_merge: bool,
+        cli_fn: F,
+    ) -> MahalaxmiResult<String>
+    where
+        F: Fn(&str, &Path, &[&str], Option<&str>, &I18nService) -> MahalaxmiResult<String>,
+    {
         let info = self
             .active_worktrees
             .get(&worker_id)
@@ -1177,7 +1222,7 @@ impl WorktreeManager {
                     &info.branch_name,
                 ];
                 let token = self.github_token.as_deref();
-                let url = run_gh(&self.project_root, &args, token, &self.i18n)?;
+                let url = cli_fn("gh", &self.project_root, &args, token, &self.i18n)?;
                 let url = url.trim().to_string();
                 if self.git_log {
                     tracing::info!(worker_id = %worker_id, pr_url = %url, "git: pull request created");
@@ -1189,7 +1234,8 @@ impl WorktreeManager {
                     if self.git_log {
                         tracing::info!(worker_id = %worker_id, pr_url = %url, "git: auto-merging pull request");
                     }
-                    let merge_result = run_gh(
+                    let merge_result = cli_fn(
+                        "gh",
                         &self.project_root,
                         &["pr", "merge", &url, "--merge"],
                         token,
@@ -1230,7 +1276,8 @@ impl WorktreeManager {
                                 &["push", "--force-with-lease"],
                                 &self.i18n,
                             )?;
-                            run_gh(
+                            cli_fn(
+                                "gh",
                                 &self.project_root,
                                 &["pr", "merge", &url, "--merge"],
                                 token,
@@ -1260,7 +1307,7 @@ impl WorktreeManager {
                     "--yes",
                 ];
                 let token = self.github_token.as_deref();
-                let url = run_glab(&self.project_root, &args, token, &self.i18n)?;
+                let url = cli_fn("glab", &self.project_root, &args, token, &self.i18n)?;
                 let url = url.trim().to_string();
                 if self.git_log {
                     tracing::info!(worker_id = %worker_id, pr_url = %url, "git: pull request created");
@@ -1273,7 +1320,8 @@ impl WorktreeManager {
                     if self.git_log {
                         tracing::info!(worker_id = %worker_id, pr_url = %url, "git: auto-merging pull request");
                     }
-                    let merge_result = run_glab(
+                    let merge_result = cli_fn(
+                        "glab",
                         &self.project_root,
                         &["mr", "merge", &iid, "--yes"],
                         token,
@@ -1314,7 +1362,8 @@ impl WorktreeManager {
                                 &["push", "--force-with-lease"],
                                 &self.i18n,
                             )?;
-                            run_glab(
+                            cli_fn(
+                                "glab",
                                 &self.project_root,
                                 &["mr", "merge", &iid, "--yes"],
                                 token,
@@ -1453,30 +1502,6 @@ fn task_to_slug(s: &str) -> String {
 /// Run a `gh` CLI command and return its stdout as a String.
 ///
 /// When `token` is `Some`, it is injected as the `GH_TOKEN` environment
-/// variable so that `gh` authenticates with the correct account regardless
-/// of what credentials are stored in `~/.config/gh/`.
-fn run_gh(
-    cwd: &Path,
-    args: &[&str],
-    token: Option<&str>,
-    i18n: &I18nService,
-) -> MahalaxmiResult<String> {
-    run_cli_tool("gh", cwd, args, token, i18n)
-}
-
-/// Run a `glab` CLI command and return its stdout as a String.
-///
-/// When `token` is `Some`, it is injected as the `GITLAB_TOKEN` environment
-/// variable for `glab` authentication.
-fn run_glab(
-    cwd: &Path,
-    args: &[&str],
-    token: Option<&str>,
-    i18n: &I18nService,
-) -> MahalaxmiResult<String> {
-    run_cli_tool("glab", cwd, args, token, i18n)
-}
-
 /// Run a CLI tool command and return its stdout as a String.
 ///
 /// `token` is injected as `GH_TOKEN` (for `gh`) or `GITLAB_TOKEN` (for `glab`)

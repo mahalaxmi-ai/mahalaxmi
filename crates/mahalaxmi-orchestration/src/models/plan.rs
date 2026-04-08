@@ -312,6 +312,22 @@ impl ExecutionPlan {
     pub fn filter_platform_scoped_tasks(&mut self) -> usize {
         let before: usize = self.phases.iter().map(|p| p.tasks.len()).sum();
 
+        // Collect the IDs of every task that will be removed so we can prune
+        // dangling `depends_on` references from surviving tasks afterwards.
+        let mut removed_ids: std::collections::HashSet<mahalaxmi_core::types::TaskId> =
+            std::collections::HashSet::new();
+
+        for phase in &self.phases {
+            for task in &phase.tasks {
+                if task.affected_files.is_empty() {
+                    continue;
+                }
+                if !task.affected_files.iter().any(|f| !is_platform_path(f)) {
+                    removed_ids.insert(task.task_id.clone());
+                }
+            }
+        }
+
         for phase in &mut self.phases {
             phase.tasks.retain(|task| {
                 if task.affected_files.is_empty() {
@@ -326,6 +342,18 @@ impl ExecutionPlan {
 
         // Drop phases that became empty after filtering.
         self.phases.retain(|p| !p.tasks.is_empty());
+
+        // Prune dangling references: surviving tasks may still have `depends_on`
+        // entries pointing at now-removed tasks.  Leaving those in place causes
+        // the dependency validator to fail with "Missing dependency" errors even
+        // though the plan itself is otherwise valid.
+        if !removed_ids.is_empty() {
+            for phase in &mut self.phases {
+                for task in &mut phase.tasks {
+                    task.dependencies.retain(|dep| !removed_ids.contains(dep));
+                }
+            }
+        }
 
         let after: usize = self.phases.iter().map(|p| p.tasks.len()).sum();
         before - after

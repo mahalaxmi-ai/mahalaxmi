@@ -214,7 +214,7 @@ pub fn format_cycle_output(
                 }
 
                 if section_content.is_empty() {
-                    markdown.push_str("No findings in this category.\n\n");
+                    markdown.push_str("_No findings._\n\n");
                 } else {
                     markdown.push_str(&section_content);
                     markdown.push_str("\n\n");
@@ -481,7 +481,7 @@ Medium content.
         let written =
             std::fs::read_to_string(dir.path().join("gaps.md")).expect("file should exist");
         assert!(
-            written.contains("No findings in this category."),
+            written.contains("_No findings._"),
             "Missing sections should be filled with placeholder text"
         );
     }
@@ -534,7 +534,7 @@ Medium content.
             .expect("Medium Findings heading must be present");
         let critical_body = &written[critical_section_start..medium_section_start];
         assert!(
-            !critical_body.contains("No findings in this category."),
+            !critical_body.contains("_No findings._"),
             "Placeholder must not appear in a section that has content"
         );
     }

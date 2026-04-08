@@ -91,23 +91,31 @@ impl ManagerPromptBuilder {
         prompt.push_str(&system_role_text);
         prompt.push_str("\n\n");
 
-        // Decomposition strategy hint — only injected when non-empty (SoftwareDevelopment and ManagerDefined produce empty hints)
+        // Decomposition strategy hint — injected only for strategies that provide
+        // explicit structural guidance (RoleBased, SectionBased). SoftwareDevelopment
+        // and ManagerDefined rely on the manager's own reasoning and produce no section.
         if let Some(ref domain) = config.domain {
-            let hint = domain.decomposition_hint();
-            if !hint.is_empty() {
-                let section_label =
-                    if matches!(domain.decomposition_strategy(), DecompositionStrategy::RoleBased { .. }) {
-                        "Decomposition Strategy (RoleBased)"
-                    } else {
-                        "Decomposition Strategy"
-                    };
-                prompt.push_str(&format_section(
-                    section_label,
-                    "decomposition_strategy",
-                    &hint,
-                    effective_format,
-                ));
-                prompt.push_str("\n\n");
+            let strategy = domain.decomposition_strategy();
+            if !matches!(
+                strategy,
+                DecompositionStrategy::SoftwareDevelopment | DecompositionStrategy::ManagerDefined
+            ) {
+                let hint = domain.decomposition_hint();
+                if !hint.is_empty() {
+                    let section_label =
+                        if matches!(strategy, DecompositionStrategy::RoleBased { .. }) {
+                            "Decomposition Strategy (RoleBased)"
+                        } else {
+                            "Decomposition Strategy"
+                        };
+                    prompt.push_str(&format_section(
+                        section_label,
+                        "decomposition_strategy",
+                        &hint,
+                        effective_format,
+                    ));
+                    prompt.push_str("\n\n");
+                }
             }
         }
 
@@ -809,6 +817,86 @@ constraint_sections:
         assert!(
             !prompt.contains("Decomposition Strategy (RoleBased)"),
             "SectionBased must not include the '(RoleBased)' suffix"
+        );
+    }
+
+    /// Verify that a RoleBased strategy with roles ["analyst", "reviewer"] produces
+    /// a manager prompt that visibly contains both role names and the numbered list.
+    #[test]
+    fn role_based_two_roles_analyst_reviewer_in_prompt() {
+        let domain = make_domain_with_strategy(
+            "decomposition_strategy:\n  role_based:\n    roles:\n      - analyst\n      - reviewer",
+        );
+        let config = ManagerPromptConfig {
+            domain: Some(domain),
+            format: ContextFormat::Markdown,
+            provider_id: "openai-foundry".to_owned(),
+            ..default_config()
+        };
+        let prompt = ManagerPromptBuilder::build(&config);
+        assert!(
+            prompt.contains("analyst"),
+            "RoleBased prompt must contain 'analyst'"
+        );
+        assert!(
+            prompt.contains("reviewer"),
+            "RoleBased prompt must contain 'reviewer'"
+        );
+        assert!(
+            prompt.contains("## Decomposition Strategy (RoleBased)"),
+            "RoleBased section must use the '## Decomposition Strategy (RoleBased)' heading in markdown"
+        );
+        // hint() produces a numbered list via enumerate
+        assert!(
+            prompt.contains("1."),
+            "RoleBased hint must produce a numbered role list"
+        );
+        assert!(
+            prompt.contains("2."),
+            "RoleBased hint must number all roles"
+        );
+    }
+
+    /// Verify that a SectionBased strategy injects a section with the label
+    /// "Decomposition Strategy" containing both max_section_tokens and overlap_tokens.
+    #[test]
+    fn section_based_section_label_and_token_values_in_markdown() {
+        let domain = make_domain_with_strategy(
+            "decomposition_strategy:\n  section_based:\n    max_section_tokens: 4000\n    overlap_tokens: 200",
+        );
+        let config = ManagerPromptConfig {
+            domain: Some(domain),
+            format: ContextFormat::Markdown,
+            provider_id: "openai-foundry".to_owned(),
+            ..default_config()
+        };
+        let prompt = ManagerPromptBuilder::build(&config);
+        assert!(
+            prompt.contains("## Decomposition Strategy"),
+            "SectionBased must inject '## Decomposition Strategy' heading in markdown format"
+        );
+        assert!(
+            prompt.contains("4000"),
+            "SectionBased hint must contain max_section_tokens value '4000'"
+        );
+        assert!(
+            prompt.contains("200"),
+            "SectionBased hint must contain overlap_tokens value '200'"
+        );
+    }
+
+    /// Verify that ManagerDefined produces no decomposition_strategy section.
+    #[test]
+    fn decomposition_hint_not_injected_for_manager_defined() {
+        let domain = make_domain_with_strategy("decomposition_strategy: manager_defined");
+        let config = ManagerPromptConfig {
+            domain: Some(domain),
+            ..default_config()
+        };
+        let prompt = ManagerPromptBuilder::build(&config);
+        assert!(
+            !prompt.contains("decomposition_strategy"),
+            "ManagerDefined must not inject a decomposition_strategy section"
         );
     }
 }

@@ -7,9 +7,9 @@ use mahalaxmi_core::types::{ProcessCommand, ProviderId};
 use mahalaxmi_core::MahalaxmiResult;
 use std::path::Path;
 
-use crate::credentials::{AuthMethod, AuthMode, CredentialSpec};
+use crate::credentials::{AuthMethod, AuthMode, CredentialSpec, ProviderStatus};
 use crate::markers::OutputMarkers;
-use crate::metadata::ProviderMetadata;
+use crate::metadata::{find_binary, parse_version_from_output, version_meets_minimum, ProviderMetadata};
 use crate::traits::AiProvider;
 use crate::types::{CostTier, Proficiency, ProviderCapabilities, TaskType};
 
@@ -70,6 +70,50 @@ impl AiderProvider {
         let mut provider = Self::new();
         provider.config = mahalaxmi_config.aider.clone();
         provider
+    }
+
+    /// Check if the Aider CLI binary exists and meets the minimum version.
+    ///
+    /// Returns [`ProviderStatus::NotInstalled`] when the binary is absent,
+    /// [`ProviderStatus::VersionTooOld`] when the installed version is below
+    /// the minimum (0.40.0), [`ProviderStatus::Error`] on subprocess failure,
+    /// or [`ProviderStatus::Ready`] otherwise.
+    pub fn get_status(&self) -> ProviderStatus {
+        if find_binary(&self.cli_binary).is_none() {
+            return ProviderStatus::NotInstalled;
+        }
+
+        let output = match std::process::Command::new(&self.cli_binary)
+            .arg("--version")
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => return ProviderStatus::Error(format!("failed to run aider --version: {e}")),
+        };
+
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let version_str = raw.trim();
+
+        match parse_version_from_output(version_str) {
+            None => {
+                tracing::warn!(
+                    version = version_str,
+                    "aider: could not parse version string; skipping version gate"
+                );
+                ProviderStatus::Ready
+            }
+            Some(found) => {
+                const MIN: (u32, u32, u32) = (0, 40, 0);
+                if !version_meets_minimum(found, MIN) {
+                    ProviderStatus::VersionTooOld(format!(
+                        "aider {}.{}.{} is older than required 0.40.0",
+                        found.0, found.1, found.2
+                    ))
+                } else {
+                    ProviderStatus::Ready
+                }
+            }
+        }
     }
 
     fn select_best_model(&self) -> Option<ModelConfig> {
@@ -227,5 +271,59 @@ impl AiProvider for AiderProvider {
 
     fn clone_box(&self) -> Box<dyn AiProvider> {
         Box::new(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_version_string(version_str: &str) -> ProviderStatus {
+        const MIN: (u32, u32, u32) = (0, 40, 0);
+        match parse_version_from_output(version_str) {
+            None => ProviderStatus::Ready,
+            Some(found) => {
+                if !version_meets_minimum(found, MIN) {
+                    ProviderStatus::VersionTooOld(format!(
+                        "aider {}.{}.{} is older than required 0.40.0",
+                        found.0, found.1, found.2
+                    ))
+                } else {
+                    ProviderStatus::Ready
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn version_0_39_0_is_too_old() {
+        assert!(matches!(
+            check_version_string("aider v0.39.0"),
+            ProviderStatus::VersionTooOld(_)
+        ));
+    }
+
+    #[test]
+    fn version_0_40_0_is_acceptable() {
+        assert!(matches!(
+            check_version_string("0.40.0"),
+            ProviderStatus::Ready
+        ));
+    }
+
+    #[test]
+    fn version_1_2_3_is_acceptable() {
+        assert!(matches!(
+            check_version_string("1.2.3"),
+            ProviderStatus::Ready
+        ));
+    }
+
+    #[test]
+    fn unparseable_version_is_acceptable() {
+        assert!(matches!(
+            check_version_string("dev-build-abc"),
+            ProviderStatus::Ready
+        ));
     }
 }

@@ -45,14 +45,28 @@ pub struct ModelSpec {
 /// Whether a provider can be used in cloud (headless) deployments.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub enum DeploymentConstraint {
-    /// Can run in desktop or cloud mode (default).
+    /// Supports both local desktop and cloud/headless deployments (default).
+    ///
+    /// Use for API-key-based providers that work anywhere (e.g., Claude with an
+    /// API key, OpenAI, Bedrock, Gemini).
     #[default]
-    Any,
+    Both,
+    /// Supports only cloud/headless deployments using API keys -- not for local-daemon
+    /// or OAuth-only providers.
+    ///
+    /// Use for providers that exclusively operate via REST APIs and have no local
+    /// daemon or CLI dependency.
+    CloudViable,
     /// Can only run on the user's local machine — not usable in cloud projects.
     ///
     /// Applies to providers that require a local daemon (Ollama) or interactive
     /// subscription login with no API key mode (GitHub Copilot).
     LocalOnly,
+    /// Legacy alias for [`Both`](DeploymentConstraint::Both) — kept for backward
+    /// compatibility with existing serialised data and call sites.
+    ///
+    /// Prefer [`Both`](DeploymentConstraint::Both) in new code.
+    Any,
 }
 
 /// Metadata describing a provider's installation, authentication, and testing requirements.
@@ -130,7 +144,7 @@ impl ProviderMetadata {
             supported_models: Vec::new(),
             config_file_path: None,
             one_shot_args: None,
-            deployment_constraint: DeploymentConstraint::Any,
+            deployment_constraint: DeploymentConstraint::Both,
             min_version: None,
         }
     }
@@ -393,5 +407,115 @@ pub async fn check_cli_auth_async(check_command: &str) -> bool {
     match tokio::time::timeout(std::time::Duration::from_secs(5), fut).await {
         Ok(Ok(o)) => o.status.success(),
         Ok(Err(_)) | Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── DeploymentConstraint serialisation ───────────────────────────────────
+
+    #[test]
+    fn deployment_constraint_serialises_to_json() {
+        let cases = [
+            (DeploymentConstraint::Both, "\"Both\""),
+            (DeploymentConstraint::CloudViable, "\"CloudViable\""),
+            (DeploymentConstraint::LocalOnly, "\"LocalOnly\""),
+            (DeploymentConstraint::Any, "\"Any\""),
+        ];
+        for (variant, expected_json) in cases {
+            let json = serde_json::to_string(&variant)
+                .expect("serialisation must not fail");
+            assert_eq!(json, expected_json, "variant serialised incorrectly");
+        }
+    }
+
+    #[test]
+    fn deployment_constraint_deserialises_from_json() {
+        let cases = [
+            ("\"Both\"", DeploymentConstraint::Both),
+            ("\"CloudViable\"", DeploymentConstraint::CloudViable),
+            ("\"LocalOnly\"", DeploymentConstraint::LocalOnly),
+            ("\"Any\"", DeploymentConstraint::Any),
+        ];
+        for (json, expected) in cases {
+            let got: DeploymentConstraint = serde_json::from_str(json)
+                .expect("deserialisation must not fail");
+            assert_eq!(got, expected, "JSON '{json}' deserialised incorrectly");
+        }
+    }
+
+    #[test]
+    fn deployment_constraint_roundtrip() {
+        let variants = [
+            DeploymentConstraint::Both,
+            DeploymentConstraint::CloudViable,
+            DeploymentConstraint::LocalOnly,
+            DeploymentConstraint::Any,
+        ];
+        for variant in variants {
+            let json = serde_json::to_string(&variant).expect("serialise");
+            let got: DeploymentConstraint = serde_json::from_str(&json).expect("deserialise");
+            assert_eq!(got, variant, "roundtrip failed for {json}");
+        }
+    }
+
+    #[test]
+    fn deployment_constraint_default_is_both() {
+        assert_eq!(
+            DeploymentConstraint::default(),
+            DeploymentConstraint::Both,
+            "default variant must be Both"
+        );
+    }
+
+    // ── ProviderMetadata backward-compat ─────────────────────────────────────
+
+    #[test]
+    fn provider_metadata_new_defaults_to_both() {
+        let meta = ProviderMetadata::new("Install hint");
+        assert_eq!(
+            meta.deployment_constraint,
+            DeploymentConstraint::Both,
+            "new() must default deployment_constraint to Both"
+        );
+    }
+
+    #[test]
+    fn provider_metadata_with_deployment_constraint_local_only() {
+        let meta = ProviderMetadata::new("Install hint")
+            .with_deployment_constraint(DeploymentConstraint::LocalOnly);
+        assert_eq!(meta.deployment_constraint, DeploymentConstraint::LocalOnly);
+    }
+
+    #[test]
+    fn provider_metadata_with_deployment_constraint_cloud_viable() {
+        let meta = ProviderMetadata::new("Install hint")
+            .with_deployment_constraint(DeploymentConstraint::CloudViable);
+        assert_eq!(meta.deployment_constraint, DeploymentConstraint::CloudViable);
+    }
+
+    #[test]
+    fn provider_metadata_deployment_constraint_serde_roundtrip() {
+        let meta = ProviderMetadata::new("Some provider")
+            .with_deployment_constraint(DeploymentConstraint::CloudViable);
+        let json = serde_json::to_string(&meta).expect("serialise metadata");
+        let got: ProviderMetadata = serde_json::from_str(&json).expect("deserialise metadata");
+        assert_eq!(got.deployment_constraint, DeploymentConstraint::CloudViable);
+    }
+
+    #[test]
+    fn provider_metadata_default_constraint_omitted_in_json_deserialises_as_both() {
+        // When deployment_constraint is absent from JSON (old serialised data),
+        // serde's #[serde(default)] must produce Both (the enum default).
+        let json = r#"{"install_hint":"hint","test_args":[],"auth_modes":[]}"#;
+        let meta: ProviderMetadata = serde_json::from_str(json)
+            .expect("deserialise metadata without deployment_constraint field");
+        assert_eq!(
+            meta.deployment_constraint,
+            DeploymentConstraint::Both,
+            "missing field must default to Both"
+        );
     }
 }

@@ -127,6 +127,15 @@ pub trait AiProvider: Send + Sync {
     /// Clones the provider into a new Boxed trait object.
     fn clone_box(&self) -> Box<dyn AiProvider>;
 
+    /// Whether this provider's CLI binary accepts a non-interactive `--print`
+    /// (or equivalent) flag that produces output on stdout and exits.
+    ///
+    /// Override to return `true` in providers that support this mode.
+    /// Default: `false`.
+    fn supports_print_mode(&self) -> bool {
+        false
+    }
+
     /// Returns a pre-configured JSON template for the specific model.
     /// Returns `None` if no template is available for the given model ID.
     fn get_model_template(&self, _model_id: &str) -> Option<String> {

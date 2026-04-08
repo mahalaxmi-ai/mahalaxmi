@@ -1167,6 +1167,25 @@ pub struct RawOrchestrationConfig {
     /// consensus runs with whatever proposals arrived. Default: 600 s (10 min).
     #[serde(default = "default_manager_hard_timeout")]
     pub manager_hard_timeout_seconds: u64,
+    /// Timeout (seconds) for the post-worker test command (e.g. `cargo test --workspace`).
+    /// Full-workspace regression suites on large codebases routinely need 20-30 min.
+    /// Default: 1800 s (30 min).
+    #[serde(default = "default_test_timeout")]
+    pub test_timeout_seconds: u64,
+    /// Enable adaptive test timeout adjustment by the registry.
+    /// When true, registry.py overwrites `test_timeout_seconds` after each cycle
+    /// based on measured compile times.  Default: true.
+    #[serde(default = "default_test_timeout_auto_adjust")]
+    pub test_timeout_auto_adjust: bool,
+    /// Minimum floor (seconds) for the adaptive test timeout.  The adaptive
+    /// formula never sets a timeout below this value.  Default: 300 (5 min).
+    #[serde(default = "default_test_timeout_min")]
+    pub test_timeout_min: u64,
+    /// Headroom multiplier applied to the measured p95 compile time.
+    /// `adaptive_timeout = max(p95 * headroom_factor, test_timeout_min)`.
+    /// Default: 1.5.
+    #[serde(default = "default_test_timeout_headroom")]
+    pub test_timeout_headroom_factor: f64,
 }
 
 fn default_min_manager_quorum() -> u32 {
@@ -1175,6 +1194,22 @@ fn default_min_manager_quorum() -> u32 {
 
 fn default_manager_hard_timeout() -> u64 {
     600
+}
+
+fn default_test_timeout() -> u64 {
+    1800
+}
+
+fn default_test_timeout_auto_adjust() -> bool {
+    true
+}
+
+fn default_test_timeout_min() -> u64 {
+    300
+}
+
+fn default_test_timeout_headroom() -> f64 {
+    1.5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1210,6 +1245,15 @@ pub struct OrchestrationConfig {
     pub min_manager_quorum: u32,
     /// Hard timeout (seconds) for all manager agents combined (REQ-007).
     pub manager_hard_timeout_seconds: u64,
+    /// Timeout (seconds) for the post-worker test command.
+    /// Default: 1800 s (30 min).
+    pub test_timeout_seconds: u64,
+    /// Enable adaptive test timeout adjustment by the registry.
+    pub test_timeout_auto_adjust: bool,
+    /// Minimum floor (seconds) for the adaptive test timeout.
+    pub test_timeout_min: u64,
+    /// Headroom multiplier applied to measured p95 compile time.
+    pub test_timeout_headroom_factor: f64,
 }
 
 impl OrchestrationConfig {
@@ -1263,6 +1307,10 @@ impl Default for OrchestrationConfig {
             stall_detection_threshold: default_stall_detection_threshold(),
             min_manager_quorum: default_min_manager_quorum(),
             manager_hard_timeout_seconds: default_manager_hard_timeout(),
+            test_timeout_seconds: default_test_timeout(),
+            test_timeout_auto_adjust: default_test_timeout_auto_adjust(),
+            test_timeout_min: default_test_timeout_min(),
+            test_timeout_headroom_factor: default_test_timeout_headroom(),
         }
     }
 }
@@ -1280,7 +1328,7 @@ fn default_timeout() -> u64 {
     300
 }
 fn default_worker_timeout() -> u64 {
-    600
+    1800
 }
 fn default_plan_review_timeout() -> u64 {
     300
@@ -1373,6 +1421,10 @@ impl OrchestrationConfig {
             stall_detection_threshold: raw.stall_detection_threshold,
             min_manager_quorum: raw.min_manager_quorum,
             manager_hard_timeout_seconds: raw.manager_hard_timeout_seconds,
+            test_timeout_seconds: raw.test_timeout_seconds,
+            test_timeout_auto_adjust: raw.test_timeout_auto_adjust,
+            test_timeout_min: raw.test_timeout_min,
+            test_timeout_headroom_factor: raw.test_timeout_headroom_factor,
         }
     }
 }

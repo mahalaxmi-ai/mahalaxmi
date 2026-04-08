@@ -280,7 +280,14 @@ C4: Every function you create MUST handle all error paths explicitly.
 
 C5: You MUST NOT introduce debug output (println!, console.log, print(),
     Debug.Log) in production code paths.
-    VIOLATION: Debug statements cause the verification check to fail.{git_constraint}",
+    VIOLATION: Debug statements cause the verification check to fail.
+
+C7: You MUST use the Write, Edit, or Bash tools to make ACTUAL file changes.
+    Describing what you would do, narrating your plan, or claiming completion
+    without executing tool calls is NOT permitted. Every task requires real
+    file modifications — not a description of modifications.
+    VIOLATION: If your output contains zero Write/Edit/Bash tool invocations,
+    your task is treated as failed regardless of what you claim.{git_constraint}",
             files = files_list,
             task_id = config.task_id,
             git_constraint = git_constraint,

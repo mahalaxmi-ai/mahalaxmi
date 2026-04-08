@@ -337,8 +337,8 @@ fn legal_domain_format_cycle_output_handles_missing_section_gracefully() {
     };
 
     assert!(
-        risk_area_body.contains("No findings in this category."),
-        "Risk Areas section body must contain placeholder text 'No findings in this category.' \
+        risk_area_body.contains("_No findings._"),
+        "Risk Areas section body must contain placeholder text '_No findings._' \
          when no worker output covered that section; got: {risk_area_body:?}"
     );
 }

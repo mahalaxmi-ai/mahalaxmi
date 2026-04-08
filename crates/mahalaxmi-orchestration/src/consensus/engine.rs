@@ -104,7 +104,9 @@ impl ConsensusEngine {
     /// strategy before delegating to the configured strategy implementation.
     ///
     /// Algorithm behaviour:
-    /// - `None` / `Unanimous`: identical to [`Self::evaluate`] — existing behaviour unchanged.
+    /// - `None`: identical to [`Self::evaluate`] — existing behaviour unchanged.
+    /// - `Unanimous`: retains only task groups proposed by ALL successful managers.
+    ///   Zero managers yields an empty list.
     /// - `Majority { threshold }`: task groups whose fraction of supporting proposers
     ///   is below `threshold` are dropped before strategy evaluation.  A group with
     ///   `n` entries out of `total` proposals passes when `n / total >= threshold`.
@@ -126,6 +128,19 @@ impl ConsensusEngine {
         let successful = proposals.iter().filter(|p| p.completed).count() as u32;
 
         let filtered_groups: Vec<TaskGroup> = match domain_algorithm {
+            Some(ConsensusAlgorithm::Unanimous) => {
+                // Retain only task groups that every successful manager proposed.
+                // When no managers completed successfully, return an empty list
+                // rather than panicking or including everything.
+                if successful == 0 {
+                    Vec::new()
+                } else {
+                    groups
+                        .into_iter()
+                        .filter(|g| g.vote_count() == successful)
+                        .collect()
+                }
+            }
             Some(ConsensusAlgorithm::Majority { threshold }) => {
                 let threshold = *threshold;
                 let total = proposals.len().max(1);
@@ -368,6 +383,7 @@ mod tests {
         };
         let engine = ConsensusEngine::new(config);
 
+        // All 2 managers propose the same task — unanimous result matches plain evaluate.
         let task = ProposedTask::new("Shared Task", "A shared task");
         let proposals = vec![
             ManagerProposal::new(ManagerId::new("m0"), vec![task.clone()], 100),
@@ -386,7 +402,81 @@ mod tests {
         assert_eq!(
             result_default.agreed_tasks.len(),
             result_with_algo.agreed_tasks.len(),
-            "Unanimous algorithm should produce identical results to default evaluate"
+            "Unanimous algorithm should produce identical results to default evaluate when all managers agree"
+        );
+    }
+
+    #[test]
+    fn evaluate_with_domain_algorithm_unanimous_drops_partial_proposals() {
+        use crate::models::proposal::ManagerProposal;
+        use crate::models::{proposal::ProposedTask, ConsensusConfiguration};
+        use mahalaxmi_core::domain::ConsensusAlgorithm;
+        use mahalaxmi_core::i18n::{locale::SupportedLocale, I18nService};
+        use mahalaxmi_core::types::{ConsensusStrategy, ManagerId};
+
+        let i18n = I18nService::new(SupportedLocale::EnUs);
+        let config = ConsensusConfiguration {
+            strategy: ConsensusStrategy::Union,
+            ..ConsensusConfiguration::default()
+        };
+        let engine = ConsensusEngine::new(config);
+
+        // 3 managers: task_a proposed by all 3, task_b proposed by only 2.
+        // Unanimous must retain task_a and drop task_b.
+        let task_a = ProposedTask::new("Task Alpha", "Proposed by every manager");
+        let task_b = ProposedTask::new("Task Beta", "Proposed by only two managers");
+
+        let p1 = ManagerProposal::new(
+            ManagerId::new("m0"),
+            vec![task_a.clone(), task_b.clone()],
+            100,
+        );
+        let p2 = ManagerProposal::new(
+            ManagerId::new("m1"),
+            vec![task_a.clone(), task_b.clone()],
+            100,
+        );
+        let p3 = ManagerProposal::new(ManagerId::new("m2"), vec![task_a.clone()], 100);
+
+        let proposals = vec![p1, p2, p3];
+        let algo = ConsensusAlgorithm::Unanimous;
+        let result = engine
+            .evaluate_with_domain_algorithm(&proposals, &i18n, Some(&algo))
+            .unwrap();
+
+        // Task Alpha: proposed by all 3 managers -> retained
+        assert!(
+            result.agreed_tasks.iter().any(|t| t.title == "Task Alpha"),
+            "Task Alpha should be retained when proposed by all 3 managers"
+        );
+        // Task Beta: proposed by only 2 of 3 managers -> dropped
+        assert!(
+            result.agreed_tasks.iter().all(|t| t.title != "Task Beta"),
+            "Task Beta should be dropped when not proposed by all managers"
+        );
+    }
+
+    #[test]
+    fn evaluate_with_domain_algorithm_unanimous_zero_managers_returns_empty() {
+        use crate::models::ConsensusConfiguration;
+        use mahalaxmi_core::domain::ConsensusAlgorithm;
+        use mahalaxmi_core::i18n::{locale::SupportedLocale, I18nService};
+        use mahalaxmi_core::types::ConsensusStrategy;
+
+        let i18n = I18nService::new(SupportedLocale::EnUs);
+        let config = ConsensusConfiguration {
+            strategy: ConsensusStrategy::Union,
+            ..ConsensusConfiguration::default()
+        };
+        let engine = ConsensusEngine::new(config);
+
+        let result = engine
+            .evaluate_with_domain_algorithm(&[], &i18n, Some(&ConsensusAlgorithm::Unanimous))
+            .unwrap();
+
+        assert!(
+            result.agreed_tasks.is_empty(),
+            "Zero managers should yield an empty agreed-tasks list"
         );
     }
 
